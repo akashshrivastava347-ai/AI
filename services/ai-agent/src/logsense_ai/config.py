@@ -21,11 +21,32 @@ class Settings(BaseSettings):
     )
 
     # --- storage -------------------------------------------------------------------
+    # Accepts either a SQLAlchemy URL or a JDBC URL (the deployment target is MySQL
+    # and its connection string is published in JDBC form). Credentials are kept
+    # OUT of this value so it can be logged; they come from the two fields below.
     database_url: str = Field(
         default="sqlite+pysqlite:///./logsense.db",
-        description="SQLAlchemy URL. SQLite for local dev; PostgreSQL in any shared env.",
+        description="SQLAlchemy or JDBC URL. SQLite for local dev; MySQL/PostgreSQL otherwise.",
     )
+    db_username: str | None = None
+    db_password: str | None = Field(default=None, repr=False)
     sql_echo: bool = False
+
+    @property
+    def resolved_database_url(self) -> str:
+        """The SQLAlchemy URL, with JDBC translated and credentials spliced in."""
+        from logsense_ai.dburl import resolve_database_url
+
+        return resolve_database_url(
+            self.database_url, username=self.db_username, password=self.db_password
+        )
+
+    @property
+    def safe_database_url(self) -> str:
+        """Password-masked form, safe to log or expose on /health."""
+        from logsense_ai.dburl import redact
+
+        return redact(self.resolved_database_url)
 
     # --- LLM provider --------------------------------------------------------------
     # The API key is NEVER stored in code or committed. Export it, or put it in a

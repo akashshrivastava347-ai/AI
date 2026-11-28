@@ -53,6 +53,49 @@ cp .env.example .env
 .venv/bin/python -m logsense_ai.cli demo
 ```
 
+## Database
+
+SQLite by default so there is nothing to install. For MySQL or PostgreSQL, set the URL
+and credentials — **a JDBC URL works as-is**, so the connection string can be pasted
+straight from a Java-side config:
+
+```bash
+.venv/bin/pip install -e ".[mysql]"        # or ".[postgres]"
+
+export LOGSENSE_DATABASE_URL='jdbc:mysql://127.0.0.1:3306/mip_db?useSSL=false&serverTimezone=UTC'
+export LOGSENSE_DB_USERNAME='mip_user'
+export LOGSENSE_DB_PASSWORD='...'          # keep it out of the URL
+
+.venv/bin/alembic upgrade head
+```
+
+Credentials are deliberately **not** part of the URL: that value is logged and reported
+on `/health`, so it is password-masked there and the credentials live in their own
+settings. Translation drops JDBC-only flags a Python driver rejects
+(`createDatabaseIfNotExist`, `serverTimezone`, `allowPublicKeyRetrieval`), percent-escapes
+the password (an unescaped `@` otherwise splits off the host and fails as a *DNS* error,
+not an auth one), and forces `utf8mb4` — MySQL's 3-byte `utf8` alias cannot store
+Devanagari, so a Hindi machine name would be silently corrupted.
+
+`createDatabaseIfNotExist=true` is intentionally not honoured. Creating a schema as a
+side effect of connecting hides a real decision; create the database once, deliberately,
+and let migrations manage what is inside it.
+
+### Verified against MySQL, not assumed
+
+The suite runs on in-memory SQLite by default (fast, no services). Point it at the real
+engine to catch dialect bugs — collation, JSON handling, `VARCHAR` index limits,
+timezone-naive `DATETIME`:
+
+```bash
+export LOGSENSE_TEST_DATABASE_URL='mysql+pymysql://user:pw@127.0.0.1:3306/logsense_test?charset=utf8mb4'
+.venv/bin/python -m pytest -q
+```
+
+All tests pass on both. On MySQL 10.11 the schema keeps `utf8mb4_unicode_ci`, the
+`NOT NULL` + `RESTRICT` provenance constraint and every `CHECK`; `डेढ़ घंटा` round-trips
+and still parses to 1.5 hours.
+
 ## Run the API
 
 ```bash
@@ -86,6 +129,7 @@ cp .env.example .env
 ```
 src/logsense_ai/
   config.py            settings; every secret from the environment
+  dburl.py             JDBC -> SQLAlchemy translation, password redaction
   db.py                engine, session scope, declarative base
   domain/              enums + ORM models (the invariants live here)
   llm/                 provider port, OpenAI adapter, deterministic fake
@@ -99,7 +143,7 @@ src/logsense_ai/
 ## Development
 
 ```bash
-.venv/bin/python -m pytest -q --cov=logsense_ai   # 80 tests, 87% coverage
+.venv/bin/python -m pytest -q --cov=logsense_ai   # 95 tests, 88% coverage
 .venv/bin/ruff check src tests
 .venv/bin/ruff format src tests
 ```

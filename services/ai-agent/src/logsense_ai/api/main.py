@@ -75,6 +75,9 @@ def health() -> dict[str, str]:
         "version": __version__,
         "llm_provider": settings.llm_provider,
         "env": settings.app_env,
+        # Password-masked, so an app team can confirm which database a deployment
+        # is pointed at without the endpoint becoming a credential leak.
+        "database": settings.safe_database_url,
     }
 
 

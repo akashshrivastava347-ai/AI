@@ -16,19 +16,34 @@ class Base(DeclarativeBase):
 
 
 def _engine_kwargs(url: str) -> dict:
-    # SQLite needs check_same_thread off for the FastAPI threadpool; Postgres wants
-    # pre-ping so a recycled connection does not surface as a request error.
     if url.startswith("sqlite"):
+        # check_same_thread off for FastAPI's threadpool.
         return {"connect_args": {"check_same_thread": False}}
-    return {"pool_pre_ping": True}
+
+    kwargs: dict = {
+        # A recycled or server-closed connection must not surface as a request error.
+        "pool_pre_ping": True,
+        # MySQL closes idle connections after wait_timeout (8h by default, but often
+        # minutes behind a proxy). Recycling below any plausible server timeout turns
+        # "MySQL server has gone away" from a user-visible 500 into a no-op.
+        "pool_recycle": 1800,
+        "pool_size": 5,
+        "max_overflow": 10,
+    }
+    if url.startswith("mysql"):
+        # Keep DDL and DML in one transaction where the engine allows it, and make
+        # isolation explicit rather than inheriting whatever the server was tuned to.
+        kwargs["isolation_level"] = "READ COMMITTED"
+    return kwargs
 
 
 _settings = get_settings()
+_url = _settings.resolved_database_url
 engine = create_engine(
-    _settings.database_url,
+    _url,
     echo=_settings.sql_echo,
     future=True,
-    **_engine_kwargs(_settings.database_url),
+    **_engine_kwargs(_url),
 )
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)

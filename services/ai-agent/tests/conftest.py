@@ -6,6 +6,7 @@ provider. No network, no API key, no cost — CI must never depend on a live LLM
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 
 import pytest
@@ -20,9 +21,21 @@ from logsense_ai.ingest.pipeline import IngestPipeline
 from logsense_ai.llm.fake import FakeLlmClient
 from logsense_ai.seed import seed_demo_plant
 
+# Default: in-memory SQLite, so the suite is fast and needs no running services.
+# Opt in to the real deployment engine with:
+#     LOGSENSE_TEST_DATABASE_URL='mysql+pymysql://user:pw@127.0.0.1:3306/logsense_test'
+# Dialect bugs — collation, JSON handling, VARCHAR index limits, timezone-naive
+# DATETIME — only appear against the real engine, so CI should run both.
+TEST_DATABASE_URL = os.environ.get("LOGSENSE_TEST_DATABASE_URL")
 
-@pytest.fixture
-def session() -> Iterator[Session]:
+
+def _build_engine():  # type: ignore[no-untyped-def]
+    if TEST_DATABASE_URL:
+        engine = create_engine(TEST_DATABASE_URL, pool_pre_ping=True, future=True)
+        # A shared server keeps state between runs; start from a known-empty schema.
+        Base.metadata.drop_all(engine)
+        return engine
+
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -31,13 +44,20 @@ def session() -> Iterator[Session]:
     )
 
     # SQLite disables foreign keys by default, which would let a RESTRICT
-    # constraint pass silently in tests and fail only in production on Postgres.
+    # constraint pass silently in tests and fail only in production. InnoDB and
+    # PostgreSQL enforce them natively, so this is a SQLite-only workaround.
     @event.listens_for(engine, "connect")
     def _enforce_foreign_keys(dbapi_connection, _record):  # type: ignore[no-untyped-def]
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 
+    return engine
+
+
+@pytest.fixture
+def session() -> Iterator[Session]:
+    engine = _build_engine()
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
     db = factory()
@@ -45,6 +65,8 @@ def session() -> Iterator[Session]:
         yield db
     finally:
         db.close()
+        if TEST_DATABASE_URL:
+            Base.metadata.drop_all(engine)
         engine.dispose()
 
 

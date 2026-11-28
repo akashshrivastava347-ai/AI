@@ -23,7 +23,9 @@ from logsense_ai.db import Base
 import logsense_ai.domain.models  # noqa: F401  (registers the models)
 
 target_metadata = Base.metadata
-config.set_main_option("sqlalchemy.url", get_settings().database_url)
+config.set_main_option(
+    "sqlalchemy.url", get_settings().resolved_database_url.replace("%", "%%")
+)
 
 # other values from the config, defined by the needs of env.py,
 # can be acquired:

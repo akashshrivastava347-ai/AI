@@ -14,6 +14,7 @@ import sys
 
 from sqlalchemy import select
 
+from logsense_ai.agent import Copilot
 from logsense_ai.config import get_settings
 from logsense_ai.db import Base, engine, session_scope
 from logsense_ai.domain.enums import RecordSource
@@ -54,6 +55,12 @@ def _build_parser() -> argparse.ArgumentParser:
     ingest.add_argument("--external-id", default=None)
 
     sub.add_parser("show", help="Show stored records and the review queue")
+
+    ask = sub.add_parser("ask", help="Ask the Copilot a question")
+    ask.add_argument("question", help="e.g. 'Line 3 conveyor motor pe kya kya hua?'")
+    ask.add_argument("--trace", action="store_true", help="Print the agent step trace")
+
+    sub.add_parser("ask-demo", help="Run a scripted set of questions against seeded history")
     return parser
 
 
@@ -64,6 +71,94 @@ def _client(provider: str | None):
     if provider:
         return build_llm_client(settings.model_copy(update={"llm_provider": provider}))
     return build_llm_client(settings)
+
+
+BADGE = {
+    "SUMMARY": "        ",
+    "FACT": "  FACT  ",
+    "CALCULATED": "  CALC  ",
+    "HYPOTHESIS": " GUESS  ",
+}
+
+
+def _print_answer(question: str, answer) -> None:
+    print("\n" + "=" * 78)
+    print(f"  Q: {question}")
+    print(
+        f"     intent={answer.intent.value}  lang={answer.language}"
+        + (f"  machine={answer.machine_name}" if answer.machine_name else "")
+    )
+    if answer.tools_used:
+        print(f"     tools: {', '.join(answer.tools_used)}")
+    print()
+    for block in answer.blocks:
+        badge = BADGE.get(block.label.value, block.label.value)
+        for i, line in enumerate(block.text.splitlines()):
+            print(f"   [{badge}] {line}" if i == 0 else f"   {' ' * (len(badge) + 2)} {line}")
+        if block.coverage:
+            print(f"   {' ' * (len(badge) + 2)} ({block.coverage})")
+        if block.disclaimer:
+            print(f"   {' ' * (len(badge) + 2)} {block.disclaimer}")
+    print()
+    if answer.guardrail_actions:
+        print(f"     guardrail: {'; '.join(answer.guardrail_actions)}")
+    if answer.degraded:
+        print(f"     DEGRADED: {answer.degraded_reason}")
+    print(
+        f"     citations={answer.citation_count} steps={answer.steps} "
+        f"latency={answer.latency_ms}ms cost=Rs{answer.cost_inr:.4f}"
+    )
+
+
+def _seed_history(session, plant) -> None:
+    """Seed a few months of plausible breakdown history for the demo questions."""
+    from datetime import date, timedelta
+
+    from sqlalchemy import select as _select
+
+    from logsense_ai.domain.models import Machine as _Machine
+    from logsense_ai.domain.models import MaintenanceRecord as _Record
+    from logsense_ai.domain.models import RawRecord as _Raw
+
+    if session.scalars(_select(_Record).limit(1)).first() is not None:
+        return  # idempotent
+
+    def _machine(code: str):
+        return session.scalars(_select(_Machine).where(_Machine.asset_code == code)).one()
+
+    rows = [
+        ("CONV-L3-MTR-01", 30, "Bearing Failure", "Bearing replaced", ["6205ZZ"], 4.2),
+        ("CONV-L3-MTR-01", 122, "Bearing Failure", "Bearing replaced", ["6205ZZ"], None),
+        ("CONV-L3-MTR-01", 214, "Bearing Failure", "Bearing replaced", ["6205ZZ"], 3.0),
+        ("CONV-L3-MTR-01", 306, "Bearing Failure", "Bearing replaced", ["6205ZZ"], 2.5),
+        ("FILL-L1-PMP-01", 60, "Bearing Failure", "Bearing replaced", ["6205ZZ"], 1.5),
+        ("CAP-L2-MTR-01", 90, "VFD Trip", "Drive reset", [], 0.5),
+        ("PACK-L4-CNV-01", 15, "Belt Failure", "Belt replaced", ["BELT-220"], 6.0),
+    ]
+    for code, days_ago, mode, action, parts, downtime in rows:
+        raw = _Raw(
+            tenant_id=plant.tenant_id,
+            plant_id=plant.id,
+            source=RecordSource.IMPORT,
+            external_id=f"demo-{code}-{days_ago}",
+            raw_text=f"{code} {mode}: {action}",
+        )
+        session.add(raw)
+        session.flush()
+        session.add(
+            _Record(
+                tenant_id=plant.tenant_id,
+                plant_id=plant.id,
+                raw_record_id=raw.id,
+                machine_id=_machine(code).id,
+                occurred_on=date.today() - timedelta(days=days_ago),
+                failure_mode=mode,
+                action=action,
+                parts=parts,
+                downtime_hours=downtime,
+            )
+        )
+    session.flush()
 
 
 def _print_result(label: str, text: str, result) -> None:
@@ -128,6 +223,39 @@ def main(argv: list[str] | None = None) -> int:
                 reporter=args.reporter,
             )
             print(json.dumps(result.__dict__, indent=2, default=str))
+        return 0
+
+    if args.command in {"ask", "ask-demo"}:
+        Base.metadata.create_all(engine)
+        with session_scope() as session:
+            plant = seed_demo_plant(session)
+            _seed_history(session, plant)
+            cop = Copilot(session, _client(args.provider))
+
+            questions = (
+                [args.question]
+                if args.command == "ask"
+                else [
+                    "Line 3 ke conveyor motor pe pichle 2 saal mein kya kya hua?",
+                    "total downtime for bearing failures",
+                    "6205ZZ bearing kahan kahan lagi hai?",
+                    "Line 3 conveyor motor kitni baar fail hua?",
+                    "which machines are worst",
+                    "कुल डाउनटाइम कितना है?",
+                    "what is the weather today",
+                ]
+            )
+            for question in questions:
+                answer, run = cop.ask(question, plant_id=plant.id)
+                _print_answer(question, answer)
+                if getattr(args, "trace", False):
+                    print("\n      --- agent trace ---")
+                    for step in run.trace():
+                        print(
+                            f"      {step['seq']}. {step['type']:<11} "
+                            f"{step['name'] or '':<20} "
+                            f"{step['summary'] or step['error'] or ''}"
+                        )
         return 0
 
     if args.command == "show":

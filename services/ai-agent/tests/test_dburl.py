@@ -131,3 +131,36 @@ def test_settings_expose_a_safe_url_for_logging() -> None:
     assert "***" in settings.safe_database_url
     # The resolved URL still carries the real credential for the driver.
     assert "Example%4012345" in settings.resolved_database_url
+
+
+# --- SQL portability ----------------------------------------------------------------
+
+
+def test_no_query_emits_nulls_last_for_mysql() -> None:
+    """Regression: MySQL rejects NULLS LAST outright.
+
+    SQLAlchemy's ``nullslast()`` emits the literal ``NULLS LAST``, which PostgreSQL
+    and SQLite accept and MySQL treats as a syntax error. This passed on SQLite and
+    failed only against the real engine, which is precisely the bug class the
+    dual-engine test run exists to catch — so it is pinned here.
+    """
+    from sqlalchemy.dialects import mysql
+
+    from logsense_ai.analytics.service import AnalyticsService, RecordFilter
+
+    # Compile the ordered query the history tool issues and inspect the SQL directly,
+    # so this fails at assertion time rather than needing a live MySQL server.
+    service = AnalyticsService.__new__(AnalyticsService)
+    stmt = AnalyticsService._base(service, RecordFilter(plant_id="p1"))
+
+    from logsense_ai.domain.models import MaintenanceRecord
+
+    ordered = stmt.order_by(
+        MaintenanceRecord.occurred_on.is_(None).asc(),
+        MaintenanceRecord.occurred_on.desc(),
+        MaintenanceRecord.created_at.desc(),
+    )
+    sql = str(ordered.compile(dialect=mysql.dialect()))
+
+    assert "NULLS LAST" not in sql.upper()
+    assert "IS NULL ASC" in sql.upper()

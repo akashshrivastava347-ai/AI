@@ -109,8 +109,263 @@ def default_extractor(user_prompt: str) -> dict:
     }
 
 
+def understand_question(user_prompt: str) -> dict:
+    """Imitate query understanding, reusing the production heuristic.
+
+    Deliberately delegates to the same keyword classifier the Copilot falls back to
+    during a provider outage, so the offline path exercises real code rather than a
+    second, divergent implementation that could drift.
+    """
+    from logsense_ai.agent.copilot import _heuristic_understanding
+
+    fenced = re.search(r"<<<DATA\n(.*?)\n>>>", user_prompt, re.DOTALL)
+    question = fenced.group(1) if fenced else user_prompt
+    return _heuristic_understanding(question).model_dump(mode="json")
+
+
+def _coverage_text(block: dict) -> str:
+    coverage = block.get("coverage") or {}
+    considered = coverage.get("considered", 0)
+    with_value = coverage.get("with_value", 0)
+    return f"{considered} records · {with_value}/{considered} with a value"
+
+
+def compose_answer(user_prompt: str) -> dict:
+    """Build grounded answer blocks from the TOOL_RESULTS in the prompt.
+
+    Every number is copied out of the tool output, exactly as a well-behaved model
+    would, so the offline path produces answers that genuinely pass the guardrail
+    instead of being waved through.
+    """
+    match = re.search(
+        r"TOOL_RESULTS \(the ONLY permitted source of numbers\):\n(\{.*?\})\n\nQuestion:",
+        user_prompt,
+        re.DOTALL,
+    )
+    if not match:
+        return {"blocks": [{"label": "SUMMARY", "text": "No tool output was provided."}]}
+
+    try:
+        results = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return {"blocks": [{"label": "SUMMARY", "text": "Tool output was unreadable."}]}
+
+    blocks: list[dict] = []
+
+    counts = results.get("record_counts", {}).get("values", {})
+    downtime = results.get("downtime_stats", {}).get("values", {})
+    kpis = results.get("reliability_kpis", {}).get("values", {})
+    history = results.get("machine_history", {}).get("values", {})
+    pareto = results.get("failure_pareto", {}).get("values", {})
+    parts = results.get("part_usage", {}).get("values", {})
+    tops = results.get("top_machines", {}).get("values", {})
+    cost = results.get("downtime_cost", {}).get("values", {})
+
+    record_count = counts.get("record_count", history.get("returned", 0))
+
+    # "Total downtime 0 hours" is a claim about the PLANT; "no records" is a claim
+    # about the DATA. Reporting the first when the second is true tells a maintenance
+    # manager their line ran perfectly, which is the opposite of the truth.
+    any_evidence = any(
+        (results.get(tool, {}).get("record_ids") or [])
+        for tool in (
+            "record_counts",
+            "downtime_stats",
+            "machine_history",
+            "reliability_kpis",
+            "part_usage",
+            "failure_pareto",
+            "top_machines",
+            "downtime_cost",
+        )
+    )
+    if not any_evidence and not record_count:
+        return {
+            "blocks": [
+                {
+                    "label": "SUMMARY",
+                    "text": (
+                        "No maintenance records match this question, so there is nothing "
+                        "to report. This means no data, not zero downtime."
+                    ),
+                }
+            ]
+        }
+
+    if record_count:
+        blocks.append(
+            {
+                "label": "SUMMARY",
+                "text": f"Found {record_count} maintenance records matching this question.",
+            }
+        )
+
+    if downtime.get("total_downtime_hours") is not None and downtime.get("record_count"):
+        blocks.append(
+            {
+                "label": "CALCULATED",
+                "text": (
+                    f"Total downtime {downtime['total_downtime_hours']} hours"
+                    + (
+                        f", mean {downtime['mean_downtime_hours']} hours per event"
+                        if downtime.get("mean_downtime_hours") is not None
+                        else ""
+                    )
+                    + "."
+                ),
+                "tool": "downtime_stats",
+                "coverage": _coverage_text(results.get("downtime_stats", {})),
+            }
+        )
+
+    if kpis.get("mtbf_days") is not None:
+        blocks.append(
+            {
+                "label": "CALCULATED",
+                "text": (
+                    f"Mean interval between breakdowns {kpis['mtbf_days']} days "
+                    f"over {kpis.get('breakdown_count', 0)} breakdowns"
+                    + (
+                        f"; mean repair time {kpis['mttr_hours']} hours."
+                        if kpis.get("mttr_hours") is not None
+                        else "."
+                    )
+                ),
+                "tool": "reliability_kpis",
+                "coverage": _coverage_text(results.get("reliability_kpis", {})),
+            }
+        )
+
+    if cost.get("estimated_cost_inr"):
+        blocks.append(
+            {
+                "label": "CALCULATED",
+                "text": (
+                    f"At this plant's rate of {cost['cost_per_hour_inr']} per hour, "
+                    f"{cost['total_downtime_hours']} hours of downtime is "
+                    f"{cost['estimated_cost_inr']} rupees."
+                ),
+                "tool": "downtime_cost",
+                "coverage": _coverage_text(results.get("downtime_cost", {})),
+            }
+        )
+
+    if parts.get("total_uses"):
+        machines = ", ".join(
+            f"{row['machine_name']} ({row['uses']} uses, {row['share_percent']}%)"
+            for row in parts.get("machines", [])[:4]
+        )
+        blocks.append(
+            {
+                "label": "CALCULATED",
+                "text": (
+                    f"Part {parts['part_code']} used {parts['total_uses']} times: {machines}."
+                ),
+                "tool": "part_usage",
+                "coverage": _coverage_text(results.get("part_usage", {})),
+            }
+        )
+
+    if pareto.get("pareto"):
+        top = ", ".join(
+            f"{row['failure_mode']} ({row['count']} events, {row['share_percent']}%)"
+            for row in pareto["pareto"][:3]
+        )
+        blocks.append(
+            {
+                "label": "CALCULATED",
+                "text": f"Most frequent failure modes: {top}.",
+                "tool": "failure_pareto",
+                "coverage": _coverage_text(results.get("failure_pareto", {})),
+            }
+        )
+
+    if tops.get("machines"):
+        ranked = ", ".join(
+            f"{row['machine_name']} ({row['downtime_hours']} hours, "
+            f"{row['breakdown_count']} breakdowns)"
+            for row in tops["machines"][:3]
+        )
+        blocks.append(
+            {
+                "label": "CALCULATED",
+                "text": f"Ranked by {tops.get('metric', 'downtime')}: {ranked}.",
+                "tool": "top_machines",
+                "coverage": _coverage_text(results.get("top_machines", {})),
+            }
+        )
+
+    rows = history.get("records") or []
+    if rows:
+        lines = [
+            f"- {row.get('occurred_on') or 'undated'}: "
+            f"{row.get('failure_mode') or 'unspecified'}"
+            f"{' — ' + row['action'] if row.get('action') else ''}"
+            for row in rows[:5]
+        ]
+        blocks.append(
+            {
+                "label": "FACT",
+                "text": "Recent records:\n" + "\n".join(lines),
+                "citations": [
+                    {"record_id": row["record_id"]} for row in rows[:5] if row.get("record_id")
+                ],
+            }
+        )
+
+    # A regular recurrence is worth flagging, but only ever as a hypothesis, and with
+    # no numbers of its own — exactly what the guardrail enforces.
+    intervals = kpis.get("intervals_days") or []
+    if len(intervals) >= 2 and max(intervals) - min(intervals) <= max(intervals) * 0.35:
+        blocks.append(
+            {
+                "label": "HYPOTHESIS",
+                "text": (
+                    "The intervals between these failures are regular, which can indicate "
+                    "a wear-driven or alignment-related cause rather than random failure."
+                ),
+                "confidence": "POSSIBLE",
+            }
+        )
+
+    if not blocks:
+        blocks.append({"label": "SUMMARY", "text": "No maintenance records matched this question."})
+    return {"blocks": blocks}
+
+
+def hallucinating_composer(user_prompt: str) -> dict:
+    """Compose an answer containing invented figures.
+
+    Used to prove the numeric guardrail actually fires. A guardrail that has never
+    been shown to reject anything is an assumption, not a control.
+    """
+    return {
+        "blocks": [
+            {
+                "label": "CALCULATED",
+                "text": "Total downtime was 999.9 hours across 4242 records.",
+                "tool": "downtime_stats",
+                "coverage": "made up",
+            },
+            {
+                "label": "FACT",
+                "text": "The motor failed 77 times last quarter.",
+                "citations": [{"record_id": "does-not-exist"}],
+            },
+            {
+                "label": "SUMMARY",
+                "text": "Failures happen because of poor lubrication.",
+            },
+        ]
+    }
+
+
 class FakeLlmClient:
-    """Rule-based stand-in for a real provider."""
+    """Rule-based stand-in for a real provider.
+
+    Dispatches on the requested schema, so one adapter serves extraction, query
+    understanding, planning and answer composition.
+    """
 
     def __init__(
         self,
@@ -118,12 +373,25 @@ class FakeLlmClient:
         *,
         model: str = "fake-extract-v1",
         fail_times: int = 0,
+        composer: Callable[[str], dict] | None = None,
     ) -> None:
         self._extractor = extractor or default_extractor
+        self._composer = composer or compose_answer
         self._model = model
         # Lets tests exercise the retry and degradation paths deterministically.
         self._fail_times = fail_times
         self.calls: list[tuple[str, str]] = []
+
+    def _payload_for(self, schema_name: str, user: str) -> dict:
+        if schema_name == "QueryUnderstanding":
+            return understand_question(user)
+        if schema_name == "ComposedAnswer":
+            return self._composer(user)
+        if schema_name == "_PlannedCalls":
+            # Empty plan: the Copilot then uses its per-intent default, which is the
+            # deterministic path worth exercising offline.
+            return {"calls": []}
+        return self._extractor(user)
 
     def complete_json(
         self,
@@ -140,7 +408,7 @@ class FakeLlmClient:
             self._fail_times -= 1
             raise LlmError("fake provider outage", retryable=True)
 
-        payload = self._extractor(user)
+        payload = self._payload_for(schema.__name__, user)
         raw_text = json.dumps(payload, default=str)
         try:
             parsed = schema.model_validate(payload)

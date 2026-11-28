@@ -53,6 +53,71 @@ cp .env.example .env
 .venv/bin/python -m logsense_ai.cli demo
 ```
 
+## Ask it something (the AI part)
+
+```bash
+.venv/bin/python -m logsense_ai.cli --provider fake ask-demo
+.venv/bin/python -m logsense_ai.cli --provider fake ask "6205ZZ bearing kahan lagi hai?" --trace
+```
+
+```
+  Q: Line 3 conveyor motor kitni baar fail hua?
+     intent=REPEATED_FAILURES  machine=Line 3 Conveyor Motor
+     tools: reliability_kpis, machine_history
+
+   [        ] Found 4 maintenance records matching this question.
+   [  CALC  ] Mean interval between breakdowns 92.0 days over 4 breakdowns;
+              mean repair time 3.23 hours.
+              (4 records · 3/4 with a value)
+   [  FACT  ] Recent records:
+              - 2026-10-29: Bearing Failure — Bearing replaced
+   [ GUESS  ] The intervals between these failures are regular, which can indicate
+              a wear-driven or alignment-related cause rather than random failure.
+              This is a hypothesis and requires engineering validation.
+```
+
+Every figure above came from SQL and was re-checked against that SQL after the model
+wrote the sentence. `CALC` carries its coverage; `FACT` carries citations to real rows;
+`GUESS` carries a disclaimer and may contain no numbers of its own.
+
+### Why you can trust the numbers
+
+The model never does arithmetic. It understands the question and phrases the answer;
+every figure is computed by `analytics/` and injected as data. After composition, a
+deterministic guardrail re-reads the answer and rejects anything ungrounded:
+
+| Check | On violation |
+|---|---|
+| Every numeral in `FACT`/`CALCULATED` appears in this run's tool output | block dropped, action logged |
+| Every `FACT` block has a resolvable citation | block dropped |
+| Causal language outside a `HYPOTHESIS` | force-relabelled, disclaimer attached |
+| A `HYPOTHESIS` contains no new numerals | numeral replaced with `[unavailable]` |
+| No records matched | says "no data, not zero downtime" |
+
+Point a deliberately lying model at it and watch:
+
+```bash
+.venv/bin/python -m pytest tests/test_copilot.py -k hallucinated -q
+```
+
+The fake asserts *"Total downtime was 999.9 hours across 4242 records"*, cites a
+record that does not exist, and claims a root cause. What reaches the user is the real
+figure, no uncited claim, and the causal sentence demoted to a labelled hypothesis.
+
+### API
+
+```bash
+curl -s localhost:8000/api/v1/assistant/ask -H 'content-type: application/json' -d '{
+  "plant_id": "<id>",
+  "question": "Line 3 ke conveyor motor pe pichle 2 saal mein kya kya hua?",
+  "include_trace": false
+}' | jq
+```
+
+`blocks[].label` is the trust contract: a client renders its badge straight from the
+label and never decides for itself what counts as a fact. `include_trace` is opt-in so
+a mobile client is not forced to download the full step trace.
+
 ## Database
 
 SQLite by default so there is nothing to install. For MySQL or PostgreSQL, set the URL
@@ -109,6 +174,7 @@ and still parses to 1.5 hours.
 | `POST /api/v1/messages` | Ingest one technician message |
 | `GET /api/v1/plants/{id}/records` | Records that were accepted |
 | `GET /api/v1/plants/{id}/review-queue` | Extractions needing a human, worst first |
+| `POST /api/v1/assistant/ask` | Ask a question, get a verified, cited answer |
 | `GET /api/v1/raw-records/{id}` | **View Source** — the original message, verbatim |
 | `GET /health` | Liveness + configured provider |
 
@@ -135,6 +201,8 @@ src/logsense_ai/
   llm/                 provider port, OpenAI adapter, deterministic fake
   extraction/          Hinglish dictionary, schema, prompts, service
   resolution/          exact → alias → fuzzy machine resolver
+  analytics/           deterministic SQL statistics — every number starts here
+  agent/               tool registry, budgeted runtime, guardrail, Copilot
   ingest/              pipeline + confidence scoring
   api/                 FastAPI surface
   cli.py               demo / ingest / show
@@ -143,7 +211,7 @@ src/logsense_ai/
 ## Development
 
 ```bash
-.venv/bin/python -m pytest -q --cov=logsense_ai   # 95 tests, 88% coverage
+.venv/bin/python -m pytest -q --cov=logsense_ai   # 162 tests, 88% coverage
 .venv/bin/ruff check src tests
 .venv/bin/ruff format src tests
 ```

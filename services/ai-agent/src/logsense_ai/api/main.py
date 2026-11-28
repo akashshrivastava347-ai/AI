@@ -15,7 +15,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from logsense_ai import __version__
+from logsense_ai.agent import Copilot, answer_to_dict
 from logsense_ai.api.schemas import (
+    AskRequest,
+    AskResponse,
     IngestMessageRequest,
     IngestMessageResponse,
     MachineOut,
@@ -41,6 +44,10 @@ app = FastAPI(
 
 def get_pipeline(session: Session = Depends(get_session)) -> IngestPipeline:
     return IngestPipeline(session, build_llm_client())
+
+
+def get_copilot(session: Session = Depends(get_session)) -> Copilot:
+    return Copilot(session, build_llm_client())
 
 
 @app.exception_handler(LlmError)
@@ -175,3 +182,26 @@ def view_source(raw_record_id: str, session: Session = Depends(get_session)) -> 
         "received_at": raw.received_at.isoformat(),
         "metadata": raw.source_metadata,
     }
+
+
+@app.post("/api/v1/assistant/ask", response_model=AskResponse, tags=["assistant"])
+def ask_assistant(
+    payload: AskRequest,
+    copilot: Copilot = Depends(get_copilot),
+    session: Session = Depends(get_session),
+) -> AskResponse:
+    """Ask a question about the plant's maintenance history.
+
+    Read-only: the assistant never writes a record, an alias or a document. Every
+    figure in the reply was computed in SQL and re-verified against that computation
+    after generation, so a client can render the numbers without second-guessing them.
+    """
+    from logsense_ai.domain.models import Plant
+
+    if session.get(Plant, payload.plant_id) is None:
+        raise HTTPException(status_code=404, detail=f"Unknown plant {payload.plant_id!r}")
+
+    answer, run = copilot.ask(payload.question, plant_id=payload.plant_id)
+    body = answer_to_dict(answer)
+    body["trace"] = run.trace() if payload.include_trace else None
+    return AskResponse.model_validate(body)

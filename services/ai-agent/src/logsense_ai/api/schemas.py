@@ -72,3 +72,56 @@ class ReviewItemOut(BaseModel):
     downtime_hours: float | None
     overall_confidence: float
     review_reasons: list[str]
+
+
+class AskRequest(BaseModel):
+    """A question for the Copilot. Shaped for both mobile and web clients."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    plant_id: str
+    question: str = Field(min_length=2, max_length=1000)
+    # Engineers and above may request the step trace. Mobile clients normally omit it:
+    # a trace is far larger than the answer and is not shown on a phone.
+    include_trace: bool = False
+
+
+class CitationOut(BaseModel):
+    record_id: str
+    raw_record_id: str | None = None
+    occurred_on: str | None = None
+    excerpt: str | None = None
+
+
+class AnswerBlockOut(BaseModel):
+    label: str
+    text: str
+    citations: list[CitationOut] = Field(default_factory=list)
+    tool: str | None = None
+    coverage: str | None = None
+    confidence: str | None = None
+    disclaimer: str | None = None
+
+
+class AskResponse(BaseModel):
+    """The verified answer.
+
+    ``blocks[].label`` is the trust contract: a client renders its badge directly from
+    the label and never decides for itself whether something is a fact.
+    """
+
+    question: str
+    intent: str
+    language: str
+    blocks: list[AnswerBlockOut]
+    machine_id: str | None = None
+    machine_name: str | None = None
+    tools_used: list[str] = Field(default_factory=list)
+    citation_count: int = 0
+    guardrail_actions: list[str] = Field(default_factory=list)
+    degraded: bool = False
+    degraded_reason: str | None = None
+    latency_ms: int = 0
+    cost_inr: float = 0.0
+    steps: int = 0
+    trace: list[dict] | None = None

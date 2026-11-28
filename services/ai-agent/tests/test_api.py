@@ -118,3 +118,154 @@ def test_llm_unavailable_returns_actionable_503(session: Session, plant: Plant) 
         assert "fake" in body["hint"]
     finally:
         app.dependency_overrides.clear()
+
+
+# --- assistant ----------------------------------------------------------------------
+
+
+def _seed_history(session: Session, plant: Plant) -> None:
+    from datetime import date, timedelta
+
+    from sqlalchemy import select as _select
+
+    from logsense_ai.domain.enums import RecordKind, RecordSource
+    from logsense_ai.domain.models import Machine, MaintenanceRecord, RawRecord
+
+    motor = session.scalars(_select(Machine).where(Machine.asset_code == "CONV-L3-MTR-01")).one()
+    for i, downtime in enumerate([4.2, 3.0, 2.5]):
+        raw = RawRecord(
+            tenant_id=plant.tenant_id,
+            plant_id=plant.id,
+            source=RecordSource.IMPORT,
+            external_id=f"api-{i}",
+            raw_text="MTR brng noise L3 conv, replcd 6205ZZ",
+        )
+        session.add(raw)
+        session.flush()
+        session.add(
+            MaintenanceRecord(
+                tenant_id=plant.tenant_id,
+                plant_id=plant.id,
+                raw_record_id=raw.id,
+                machine_id=motor.id,
+                occurred_on=date.today() - timedelta(days=30 + 92 * i),
+                failure_mode="Bearing Failure",
+                action="Bearing replaced",
+                parts=["6205ZZ"],
+                downtime_hours=downtime,
+                kind=RecordKind.BREAKDOWN,
+            )
+        )
+    session.flush()
+
+
+@pytest.fixture
+def assistant_client(session: Session, plant: Plant, settings: Settings) -> Iterator[TestClient]:
+    from logsense_ai.agent import Copilot
+    from logsense_ai.api.main import get_copilot
+
+    _seed_history(session, plant)
+    app.dependency_overrides[get_session] = lambda: session
+    app.dependency_overrides[get_copilot] = lambda: Copilot(
+        session, FakeLlmClient(), settings=settings
+    )
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_ask_returns_labelled_blocks(assistant_client: TestClient, plant: Plant) -> None:
+    """Clients render trust badges straight off the label, so it must always be present."""
+    response = assistant_client.post(
+        "/api/v1/assistant/ask",
+        json={
+            "plant_id": plant.id,
+            "question": "Line 3 ke conveyor motor pe pichle 2 saal mein kya kya hua?",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+
+    assert body["intent"] == "MACHINE_HISTORY"
+    assert body["machine_name"] == "Line 3 Conveyor Motor"
+    assert body["blocks"]
+    assert all(b["label"] for b in body["blocks"])
+    assert body["citation_count"] > 0
+
+
+def test_ask_numbers_match_the_database(
+    assistant_client: TestClient, session: Session, plant: Plant
+) -> None:
+    from logsense_ai.analytics import AnalyticsService
+    from logsense_ai.analytics.service import RecordFilter
+
+    expected = AnalyticsService(session).downtime(RecordFilter(plant_id=plant.id))
+    total = expected.values["total_downtime_hours"]
+
+    body = assistant_client.post(
+        "/api/v1/assistant/ask",
+        json={"plant_id": plant.id, "question": "total downtime"},
+    ).json()
+
+    assert any(str(total) in b["text"] for b in body["blocks"])
+
+
+def test_trace_is_opt_in(assistant_client: TestClient, plant: Plant) -> None:
+    """A mobile client should not be forced to download the trace."""
+    without = assistant_client.post(
+        "/api/v1/assistant/ask",
+        json={"plant_id": plant.id, "question": "total downtime"},
+    ).json()
+    assert without["trace"] is None
+
+    with_trace = assistant_client.post(
+        "/api/v1/assistant/ask",
+        json={"plant_id": plant.id, "question": "total downtime", "include_trace": True},
+    ).json()
+    assert with_trace["trace"]
+    assert any(step["type"] == "VERIFY" for step in with_trace["trace"])
+
+
+def test_ask_unknown_plant_is_404(assistant_client: TestClient) -> None:
+    response = assistant_client.post(
+        "/api/v1/assistant/ask", json={"plant_id": "nope", "question": "total downtime"}
+    )
+    assert response.status_code == 404
+
+
+def test_ask_rejects_an_empty_question(assistant_client: TestClient, plant: Plant) -> None:
+    response = assistant_client.post(
+        "/api/v1/assistant/ask", json={"plant_id": plant.id, "question": ""}
+    )
+    assert response.status_code == 422
+
+
+def test_ask_refuses_out_of_scope(assistant_client: TestClient, plant: Plant) -> None:
+    body = assistant_client.post(
+        "/api/v1/assistant/ask",
+        json={"plant_id": plant.id, "question": "what is the weather today"},
+    ).json()
+
+    assert body["intent"] == "OUT_OF_SCOPE"
+    assert body["tools_used"] == []
+
+
+def test_ask_is_plant_scoped(assistant_client: TestClient, session: Session, plant: Plant) -> None:
+    """A question against another plant must not see this plant's records."""
+    other = Plant(tenant_id="other-tenant", name="Other Plant", code="OTHER-77")
+    session.add(other)
+    session.flush()
+
+    body = assistant_client.post(
+        "/api/v1/assistant/ask",
+        json={"plant_id": other.id, "question": "total downtime"},
+    ).json()
+
+    assert "No maintenance records" in body["blocks"][0]["text"]
+
+
+def test_health_reports_a_masked_database_url(client: TestClient) -> None:
+    body = client.get("/health").json()
+    assert "database" in body
+    assert "logsense" in body["database"] or "sqlite" in body["database"]

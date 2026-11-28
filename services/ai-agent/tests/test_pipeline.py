@@ -151,3 +151,50 @@ def test_reporter_is_used_when_technician_absent(
     )
     record = session.get(MaintenanceRecord, result.maintenance_record_id)
     assert record.technician == "Ramesh"
+
+
+def test_raw_record_survives_an_unexpected_exception(
+    session: Session, plant: Plant, settings: Settings
+) -> None:
+    """Durability is a commit, not a flush.
+
+    The raw record is committed before the LLM is called, so a crash anywhere
+    downstream — in extraction, in scoring, or in the caller — cannot take the
+    technician's message with it. A flush alone would be undone by the rollback and
+    the message would have to be resent, which for a WhatsApp report means it is gone.
+    """
+
+    class _Exploding(FakeLlmClient):
+        def complete_json(self, **kwargs):  # type: ignore[no-untyped-def]
+            raise RuntimeError("unexpected failure after the raw record was stored")
+
+    pipeline = IngestPipeline(session, _Exploding(), settings=settings)
+
+    with pytest.raises(RuntimeError):
+        pipeline.ingest_message(plant_id=plant.id, raw_text=CLEAR_MESSAGE)
+
+    # Simulate the caller's transaction being torn down by the exception.
+    session.rollback()
+
+    surviving = session.scalars(select(RawRecord).where(RawRecord.plant_id == plant.id)).all()
+    assert len(surviving) == 1
+    assert surviving[0].raw_text == CLEAR_MESSAGE
+
+
+def test_cli_ingest_result_is_serialisable(pipeline: IngestPipeline, plant: Plant) -> None:
+    """Regression: IngestResult uses slots, so it has no __dict__.
+
+    The CLI serialised it with ``result.__dict__``, which raised AttributeError,
+    propagated out of the session scope and rolled back the raw record — losing the
+    message to a printing bug.
+    """
+    from dataclasses import asdict
+
+    result = pipeline.ingest_message(plant_id=plant.id, raw_text=CLEAR_MESSAGE)
+
+    with pytest.raises(AttributeError):
+        _ = result.__dict__
+
+    payload = asdict(result)
+    assert payload["raw_record_id"]
+    assert "status" in payload

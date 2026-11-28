@@ -151,3 +151,73 @@ def test_fake_adapter_is_deterministic() -> None:
     first = client.complete_json(system="s", user=text, schema=ExtractedFields)
     second = client.complete_json(system="s", user=text, schema=ExtractedFields)
     assert first.parsed.model_dump() == second.parsed.model_dump()
+
+
+# --- permanent vs retryable failures ------------------------------------------------
+
+
+class _ApiError(Exception):
+    """Mimics an SDK error carrying a status code."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Error code: 429 - You have no credits remaining. Add credits to continue.",
+        "Error code: 429 - insufficient_quota: You exceeded your current quota",
+        "Error code: 401 - Incorrect API key provided",
+        "The model `gpt-9` does not exist or you do not have access to it",
+    ],
+)
+def test_permanent_failures_are_not_retried(monkeypatch, settings: Settings, message: str) -> None:
+    """Retrying an exhausted quota wastes six seconds per row and still fails.
+
+    On a 2,000-row import that is hours of grinding before an outcome that was
+    certain from the first call — and the operator is shown "provider unavailable"
+    when the real answer is "add credits".
+    """
+    slept: list[float] = []
+    monkeypatch.setattr("time.sleep", lambda s: slept.append(s))
+    client = _client(monkeypatch, settings, [_ApiError(message)] * 3)
+
+    with pytest.raises(LlmError) as excinfo:
+        client.complete_json(system="s", user="u", schema=Answer)
+
+    assert excinfo.value.retryable is False
+    assert client.stub.call_count == 1, "a permanent failure must not be retried"
+    assert slept == [], "no backoff should be spent on a permanent failure"
+    # The message must name the cause so it is actionable.
+    assert "retrying will not help" in str(excinfo.value)
+
+
+def test_rate_limit_without_quota_wording_is_still_retried(monkeypatch, settings: Settings) -> None:
+    """A plain rate limit IS worth retrying; only quota exhaustion is permanent."""
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    client = _client(
+        monkeypatch,
+        settings,
+        [
+            _ApiError("Error code: 429 - Rate limit reached, please slow down", 429),
+            _completion(json.dumps({"value": 5})),
+        ],
+    )
+
+    assert client.complete_json(system="s", user="u", schema=Answer).parsed.value == 5
+    assert client.stub.call_count == 2
+
+
+def test_server_error_is_retried(monkeypatch, settings: Settings) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    client = _client(
+        monkeypatch,
+        settings,
+        [
+            _ApiError("Error code: 503 - service temporarily unavailable", 503),
+            _completion(json.dumps({"value": 1})),
+        ],
+    )
+    assert client.complete_json(system="s", user="u", schema=Answer).parsed.value == 1

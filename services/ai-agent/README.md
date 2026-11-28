@@ -187,7 +187,8 @@ and still parses to 1.5 hours.
 | Low confidence goes to a human | Multiplicative scoring against a per-plant threshold; ambiguity blocks approval regardless of score |
 | Never guess a number | Downtime is parsed deterministically or left `null`. Null is counted in coverage; zero would corrupt every total |
 | Retries never duplicate | Ingestion is idempotent on `(source, external_id)` — a WhatsApp redelivery cannot double a plant's downtime |
-| Provider outage loses nothing | The raw record commits *before* the LLM is called; failures become retryable rows |
+| Provider outage loses nothing | The raw record is **committed** before the LLM is called (a flush would be undone by the rollback); failures become retryable rows |
+| A dead end fails fast | An exhausted quota or bad key is not retried — the error says "add credits", not "provider unavailable" after 6s of backoff |
 | Tenancy from day one | `tenant_id` on every table from the first migration; resolution is plant-scoped |
 
 ## Layout
@@ -211,7 +212,7 @@ src/logsense_ai/
 ## Development
 
 ```bash
-.venv/bin/python -m pytest -q --cov=logsense_ai   # 162 tests, 88% coverage
+.venv/bin/python -m pytest -q --cov=logsense_ai   # 170 tests, 88% coverage
 .venv/bin/ruff check src tests
 .venv/bin/ruff format src tests
 ```

@@ -11,6 +11,7 @@ import argparse
 import json
 import logging
 import sys
+from dataclasses import asdict
 
 from sqlalchemy import select
 
@@ -177,9 +178,16 @@ def main(argv: list[str] | None = None) -> int:
         level=get_settings().log_level, format="%(levelname)s %(name)s: %(message)s"
     )
 
+    # Every command that touches data needs the schema. Creating it per-command meant
+    # `demo` worked and `ingest` crashed with "no such table" on a fresh database —
+    # the kind of inconsistency that makes someone think the product is broken.
+    # Idempotent, and only ever additive.
+    if args.command != "init-db":
+        Base.metadata.create_all(engine)
+
     if args.command == "init-db":
         Base.metadata.create_all(engine)
-        print(f"schema created at {get_settings().database_url}")
+        print(f"schema created at {get_settings().safe_database_url}")
         return 0
 
     if args.command == "seed":
@@ -189,7 +197,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "demo":
-        Base.metadata.create_all(engine)
         with session_scope() as session:
             plant = seed_demo_plant(session)
             pipeline = IngestPipeline(session, _client(args.provider))
@@ -222,11 +229,10 @@ def main(argv: list[str] | None = None) -> int:
                 external_id=args.external_id,
                 reporter=args.reporter,
             )
-            print(json.dumps(result.__dict__, indent=2, default=str))
+            print(json.dumps(asdict(result), indent=2, default=str))
         return 0
 
     if args.command in {"ask", "ask-demo"}:
-        Base.metadata.create_all(engine)
         with session_scope() as session:
             plant = seed_demo_plant(session)
             _seed_history(session, plant)

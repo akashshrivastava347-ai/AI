@@ -103,7 +103,12 @@ class IngestPipeline:
             source_metadata=source_metadata or {},
         )
         self._session.add(raw)
-        self._session.flush()
+        # COMMITTED, not merely flushed. A flush is undone by a rollback, so any later
+        # failure — a provider outage, a bug in extraction, an exception in the caller
+        # — would take the technician's message with it. Committing here is what makes
+        # "we never lose a message" true rather than aspirational, and it is why a
+        # failed row is retryable without asking anyone to resend anything.
+        self._session.commit()
 
         staged = StagedRecord(
             tenant_id=plant.tenant_id,

@@ -121,8 +121,15 @@ def _seed_history(session, plant) -> None:
     from logsense_ai.domain.models import MaintenanceRecord as _Record
     from logsense_ai.domain.models import RawRecord as _Raw
 
-    if session.scalars(_select(_Record).limit(1)).first() is not None:
-        return  # idempotent
+    # Idempotent on ITS OWN rows, not on any row at all. Checking for "any record"
+    # meant that running `demo` first (which creates undated WhatsApp records) made
+    # this skip entirely, so `ask` then answered from one dateless record and looked
+    # broken. The marker prefix keeps the two seeds independent.
+    already_seeded = session.scalars(
+        _select(_Raw).where(_Raw.external_id.like("demo-%")).limit(1)
+    ).first()
+    if already_seeded is not None:
+        return
 
     def _machine(code: str):
         return session.scalars(_select(_Machine).where(_Machine.asset_code == code)).one()

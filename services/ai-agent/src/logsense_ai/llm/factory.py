@@ -20,4 +20,12 @@ def build_llm_client(settings: Settings | None = None) -> LlmClient:
 
         return OpenAiLlmClient(settings)
 
-    raise LlmError(f"Unknown LLM provider {provider!r}. Supported: openai, fake.", retryable=False)
+    if provider in {"gemini", "google"}:
+        from logsense_ai.llm.gemini_client import GeminiLlmClient
+
+        return GeminiLlmClient(settings)
+
+    raise LlmError(
+        f"Unknown LLM provider {provider!r}. Supported: openai, gemini, fake.",
+        retryable=False,
+    )

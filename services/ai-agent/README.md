@@ -48,10 +48,57 @@ nothing. **Refusing to guess is the feature.**
 ## Run it against a real model
 
 ```bash
-cp .env.example .env
-# put your key in .env — it is git-ignored
+cp .env.example .env    # put your key in .env — it is git-ignored
 .venv/bin/python -m logsense_ai.cli demo
 ```
+
+Two providers are supported behind one port. Adding the second required **no change to
+any call site** — extraction, the Copilot and the guardrail neither know nor care which
+provider answered.
+
+```bash
+# OpenAI
+LOGSENSE_LLM_PROVIDER=openai LOGSENSE_LLM_API_KEY=sk-...
+
+# Google Gemini
+LOGSENSE_LLM_PROVIDER=gemini LOGSENSE_LLM_API_KEY=AQ...
+LOGSENSE_LLM_MODEL_EXTRACT=gemini-3-flash-preview
+LOGSENSE_LLM_THINKING_BUDGET=0     # extraction is mechanical; thinking costs 30% latency
+```
+
+### Measured against live Gemini
+
+`gemini-3-flash-preview`, the six demo messages:
+
+| | Deterministic fake | Live Gemini |
+|---|---|---|
+| Auto-approved | 4/6 (67%) | **4/6 (67%)** |
+| Devanagari message confidence | 0.88 | **0.92** |
+| Latency per row | ~10ms | 13.7s → **9.7s** with thinking off |
+| Cost per 1,000 rows | — | ~₹22 *(at the configured rate table — set it for your provider)* |
+
+The real model and the offline stand-in agree on the headline number, and the real one
+is *better* on Devanagari. The two rejections were correct in both cases: one genuinely
+ambiguous machine, one message that says nothing.
+
+A Copilot answer, cross-checked claim by claim against SQL:
+
+| Model's claim | SQL |
+|---|---|
+| "4 breakdown records" | 4 |
+| "MTBF 92.0 days" | 92.0 |
+| "MTTR 3.23 hours" | 3.23 |
+| "2.5 to 4.2 hours" | 2.5 – 4.2 |
+
+Its one causal sentence — *"lubrication ki kami ya galat alignment ki wajah se"* — was
+placed in a `HYPOTHESIS` block with the disclaimer attached, unprompted.
+
+**Caveats worth knowing.** `gemini-3-flash-preview` is a preview model and returns 503
+"high demand" intermittently, which the adapter retries. Google retires model aliases
+without notice (`gemini-2.5-flash` is already closed to new users), so a retired alias
+is treated as a permanent failure rather than retried forever. And the cost figures use
+the configured rate table, whose defaults are OpenAI's — set them for your provider or
+the numbers will be wrong.
 
 ## Ask it something (the AI part)
 
@@ -199,7 +246,7 @@ src/logsense_ai/
   dburl.py             JDBC -> SQLAlchemy translation, password redaction
   db.py                engine, session scope, declarative base
   domain/              enums + ORM models (the invariants live here)
-  llm/                 provider port, OpenAI adapter, deterministic fake
+  llm/                 provider port, OpenAI + Gemini adapters, deterministic fake
   extraction/          Hinglish dictionary, schema, prompts, service
   resolution/          exact → alias → fuzzy machine resolver
   analytics/           deterministic SQL statistics — every number starts here
@@ -212,7 +259,7 @@ src/logsense_ai/
 ## Development
 
 ```bash
-.venv/bin/python -m pytest -q --cov=logsense_ai   # 170 tests, 88% coverage
+.venv/bin/python -m pytest -q --cov=logsense_ai   # 191 tests, 88% coverage
 .venv/bin/ruff check src tests
 .venv/bin/ruff format src tests
 ```

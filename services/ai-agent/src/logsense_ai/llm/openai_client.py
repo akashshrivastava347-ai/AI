@@ -15,7 +15,13 @@ import time
 from pydantic import ValidationError
 
 from logsense_ai.config import Settings
-from logsense_ai.llm.base import LlmError, LlmResponse, LlmUsage, T
+from logsense_ai.llm.base import (
+    LlmError,
+    LlmResponse,
+    LlmUsage,
+    T,
+    is_permanent_failure,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,36 +30,6 @@ _RETRY_NOTE = (
     "Reply again with ONLY a JSON object matching the schema exactly. No prose, no "
     "code fences."
 )
-
-# Conditions that retrying cannot fix. Backing off three times against an exhausted
-# billing account wastes six seconds per row — on a 2,000-row import that is hours of
-# grinding before a failure that was certain from the first call. Worse, the operator
-# sees "provider unavailable" when the real answer is "add credits".
-_PERMANENT_ERROR_MARKERS = (
-    "no credits remaining",
-    "insufficient_quota",
-    "exceeded your current quota",
-    "billing",
-    "invalid_api_key",
-    "incorrect api key",
-    "account is not active",
-    "has been deactivated",
-    "model_not_found",
-    "does not exist or you do not have access",
-)
-
-
-def _is_permanent(exc: Exception) -> bool:
-    """True when retrying is pointless and the operator must intervene.
-
-    A 429 is ambiguous: rate limiting is worth retrying, an exhausted quota is not.
-    They are distinguished by message, because the status code alone cannot.
-    """
-    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-    if status in (401, 403, 404):
-        return True
-    text = str(exc).lower()
-    return any(marker in text for marker in _PERMANENT_ERROR_MARKERS)
 
 
 class OpenAiLlmClient:
@@ -122,7 +98,7 @@ class OpenAiLlmClient:
                 # Fail fast on a condition retrying cannot fix, and say what it is.
                 # "Add credits" is actionable; "provider unavailable" after six seconds
                 # of backoff is not.
-                if _is_permanent(exc):
+                if is_permanent_failure(exc):
                     logger.error("LLM call failed permanently: %s", exc)
                     raise LlmError(
                         f"LLM provider rejected the request and retrying will not help: {exc}",

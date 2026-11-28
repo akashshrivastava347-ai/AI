@@ -51,20 +51,30 @@ class Settings(BaseSettings):
     # --- LLM provider --------------------------------------------------------------
     # The API key is NEVER stored in code or committed. Export it, or put it in a
     # .env file that is git-ignored:  LOGSENSE_LLM_API_KEY=sk-...
-    llm_provider: str = Field(default="openai", description="openai | fake")
+    llm_provider: str = Field(default="openai", description="openai | gemini | fake")
     llm_api_key: str | None = Field(default=None, repr=False)
     llm_base_url: str | None = None
 
     # Cheap, fast model for bulk row and message extraction. Quality model is used
     # later for planning and answer composition (Story 3+).
+    # Defaults suit OpenAI. For Gemini, set these explicitly — model aliases there
+    # are retired without notice, and a retired alias is a silent outage.
     llm_model_extract: str = "gpt-4o-mini"
     llm_model_reason: str = "gpt-4o"
 
     llm_timeout_seconds: float = 30.0
     llm_max_retries: int = 2
 
-    # Cost tracking, USD per 1M tokens. Update when provider pricing changes; recorded
-    # costs are never recomputed retroactively (docs/03 section 6).
+    # Gemini only. Extraction is a mechanical transformation, not a reasoning task, so
+    # thinking tokens buy nothing and cost ~30% more latency (measured: 13.7s -> 9.7s
+    # per row). Set to 0 to disable, None to leave the model's default alone. Ignored
+    # by providers with no equivalent.
+    llm_thinking_budget: int | None = None
+
+    # Cost tracking, USD per 1M tokens. These DEFAULTS ARE OPENAI'S gpt-4o-mini rates.
+    # Set them explicitly for any other provider, or recorded costs will be wrong —
+    # they are a per-tenant margin input, not a decoration (docs/03 section 6).
+    # Recorded costs are never recomputed retroactively when rates change.
     llm_cost_input_per_mtok_usd: float = 0.15
     llm_cost_output_per_mtok_usd: float = 0.60
     usd_to_inr: float = 88.0

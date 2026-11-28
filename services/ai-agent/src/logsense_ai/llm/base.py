@@ -19,6 +19,41 @@ from pydantic import BaseModel
 
 T = TypeVar("T", bound=BaseModel)
 
+# Conditions no retry can fix. Backing off three times against an exhausted billing
+# account wastes seconds per row — on a 2,000-row import, hours of grinding toward a
+# failure that was certain on the first call, while the operator reads "provider
+# unavailable" instead of "add credits".
+#
+# Shared by every adapter so one provider's lesson applies to all of them.
+PERMANENT_FAILURE_MARKERS: tuple[str, ...] = (
+    "no credits remaining",
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "exceeded your current quota",
+    "billing",
+    "invalid_api_key",
+    "incorrect api key",
+    "api key not valid",
+    "account is not active",
+    "has been deactivated",
+    "model_not_found",
+    "does not exist or you do not have access",
+)
+
+
+def is_permanent_failure(error: object, *, extra_markers: tuple[str, ...] = ()) -> bool:
+    """True when the operator must intervene and retrying is pointless.
+
+    A 429 is ambiguous: rate limiting is worth retrying, an exhausted quota is not.
+    Only the message distinguishes them, so classification is by text rather than by
+    status code alone.
+    """
+    status = getattr(error, "status_code", None) or getattr(error, "code", None)
+    if status in (401, 403, 404):
+        return True
+    text = str(error).lower()
+    return any(m in text for m in PERMANENT_FAILURE_MARKERS + extra_markers)
+
 
 class LlmError(RuntimeError):
     """Provider failure that survived the adapter's retries.
